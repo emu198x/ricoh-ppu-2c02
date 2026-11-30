@@ -2523,6 +2523,40 @@ mod tests {
     }
 
     #[test]
+    fn undriven_open_bus_bits_decay_after_the_decay_time() {
+        let mut mapper = dummy_mapper();
+        let mut ppu = Ppu::new();
+        ppu.cpu_write(0x2003, 0x1F, &mut mapper);
+        // PPUSTATUS drives bits 7-5; bits 4-0 come from the decay register.
+        assert_eq!(ppu.cpu_read(0x2002, &mut mapper) & 0x1F, 0x1F);
+        ppu.ppu_clock += OPEN_BUS_DECAY_TICKS;
+        assert_eq!(ppu.cpu_read(0x2002, &mut mapper) & 0x1F, 0);
+    }
+
+    #[test]
+    fn a_frame_with_rendering_off_shows_only_the_backdrop() {
+        let mut mapper = dummy_mapper();
+        let mut ppu = Ppu::new();
+        ppu.palette_ram[0] = 0x21;
+        // Two frames cover every dot, including the lines below the picture.
+        for _ in 0..2 * 341 * 262 {
+            ppu.tick(&mut mapper);
+        }
+        let backdrop = ppu.framebuffer()[0];
+        assert_ne!(backdrop, 0, "the backdrop was drawn");
+        assert!(ppu.framebuffer().iter().all(|&pixel| pixel == backdrop));
+    }
+
+    #[test]
+    fn ppudata_writes_to_chr_rom_are_dropped() {
+        let mut mapper = mapper_with_chr(vec![0xAA; 8192]);
+        let mut ppu = Ppu::new();
+        ppu.v = 0x0000;
+        ppu.cpu_write(0x2007, 0x55, &mut mapper);
+        assert_eq!(mapper.chr_read(0x0000), 0xAA);
+    }
+
+    #[test]
     fn cpu_write_to_unreachable_arm_is_noop() {
         // The match in cpu_write covers 0..=7. Mirroring trims reg
         // input via `& 0x07`, so every value maps to 0..7. The `_`
