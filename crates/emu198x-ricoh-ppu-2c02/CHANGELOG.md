@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-30
+
+### Changed
+
+- Released from its own repository, [emu198x/ricoh-ppu-2c02](https://github.com/emu198x/ricoh-ppu-2c02), with its history. Adds tests for open-bus decay, a frame with rendering off and PPUDATA writes into CHR ROM; no change in behaviour.
+
 ## 0.1.1
 
 ### Added
