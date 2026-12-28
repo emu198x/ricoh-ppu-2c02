@@ -532,7 +532,7 @@ impl Ppu {
 
         if self.rendering_enabled() {
             if self.dot >= 257 && self.dot <= 320 {
-                self.update_sprite_bus_address();
+                self.sprite_fetch_bus_cycle(mapper);
             }
             if (self.dot >= 1 && self.dot <= 256) || (self.dot >= 321 && self.dot <= 340) {
                 self.bg_fetch_cycle(mapper);
@@ -578,7 +578,7 @@ impl Ppu {
                 self.sprite_eval_cycle();
             }
             if self.dot >= 257 && self.dot <= 320 {
-                self.update_sprite_bus_address();
+                self.sprite_fetch_bus_cycle(mapper);
                 // Spread the pattern fetch across the window: load sprite
                 // `idx` at the 5th dot of its 8-dot slot (Mesen's case-4
                 // `LoadSpriteTileInfo` step) so each is fetched with that
@@ -1025,6 +1025,16 @@ impl Ppu {
     /// Compute the PPU bus address for sprite tile fetch dots
     /// (257-320). Each sprite takes 8 dots: 2 garbage NT, 2
     /// garbage attr, 2 pattern lo, 2 pattern hi.
+    fn sprite_fetch_bus_cycle(&mut self, mapper: &mut dyn PpuCartridge) {
+        self.update_sprite_bus_address();
+        // Each two-dot fetch holds its address for both dots. Cartridges
+        // see one read for each nametable, attribute and pattern fetch,
+        // including the dummy fetches for empty sprite slots.
+        if (self.dot - 257).is_multiple_of(2) {
+            mapper.notify_ppu_read(self.bus_address & 0x3FFF, true);
+        }
+    }
+
     fn update_sprite_bus_address(&mut self) {
         // "OAMADDR is set to 0 during each of ticks 257-320 (the sprite tile
         // loading interval) of the pre-render and visible scanlines" (nesdev
@@ -3251,6 +3261,36 @@ mod tests {
         assert_eq!(mapper.register_writes, [(0x2000, 0x20), (0x2009, 0x18)]);
     }
 
+    #[test]
+    fn cartridge_observes_all_sprite_bus_reads_even_for_empty_slots() {
+        let mut ppu = Ppu::new();
+        let mut mapper = RecordingMapper::new();
+        ppu.mask = 0x18;
+        ppu.dot = 257;
+
+        for scanline in [ppu.pre_render_line(), 0] {
+            ppu.scanline = scanline;
+            ppu.dot = 257;
+            ppu.v = 0;
+            for _ in 257..=320 {
+                ppu.tick(&mut mapper);
+            }
+
+            assert_eq!(
+                mapper.bus_reads,
+                [
+                    (0x2000, true),
+                    (0x23c0, true),
+                    (0x0ff0, true),
+                    (0x0ff8, true)
+                ]
+                .repeat(8)
+            );
+            assert!(mapper.fetches.is_empty());
+            mapper.bus_reads.clear();
+        }
+    }
+
     /// Wraps the dummy mapper and records the CHR addresses read, so a
     /// test can assert on the address a fetch *used* rather than on a
     /// recomputation of it.
@@ -3259,6 +3299,7 @@ mod tests {
         reads: Vec<u16>,
         fetches: Vec<PatternFetch>,
         register_writes: Vec<(u16, u8)>,
+        bus_reads: Vec<(u16, bool)>,
     }
 
     impl RecordingMapper {
@@ -3268,11 +3309,16 @@ mod tests {
                 reads: Vec::new(),
                 fetches: Vec::new(),
                 register_writes: Vec::new(),
+                bus_reads: Vec::new(),
             }
         }
     }
 
     impl PpuCartridge for RecordingMapper {
+        fn notify_ppu_read(&mut self, addr: u16, rendering: bool) {
+            self.bus_reads.push((addr, rendering));
+        }
+
         fn chr_read_rendering(&mut self, addr: u16, fetch: PatternFetch) -> u8 {
             self.fetches.push(fetch);
             self.chr_read(addr)
