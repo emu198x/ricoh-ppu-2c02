@@ -41,6 +41,15 @@ pub enum Mirroring {
     SingleScreenUpper,
 }
 
+/// Source of a pattern table fetch during rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternFetch {
+    /// Pattern data for the background.
+    Background,
+    /// Pattern data for a sprite.
+    Sprite,
+}
+
 /// The cartridge connector, from the PPU's side: CHR access,
 /// nametable mirroring, nametable overrides and the address-bus
 /// notifications some mappers count.
@@ -61,6 +70,16 @@ pub trait PpuCartridge {
     /// (`$0000-$1FFF`). `&mut self` is required for mappers with
     /// read-side-effect latches (MMC2, MMC4).
     fn chr_read(&mut self, addr: u16) -> u8;
+
+    /// Rendering fetch from a pattern table. The default uses the same
+    /// mapping as a CPU-driven PPUDATA read.
+    fn chr_read_rendering(&mut self, addr: u16, _fetch: PatternFetch) -> u8 {
+        self.chr_read(addr)
+    }
+
+    /// CPU write on the PPU register bus. The address retains its mirror
+    /// bits for cartridges that snoop the CPU bus with their own decoding.
+    fn notify_ppu_register_write(&mut self, _addr: u16, _value: u8) {}
 
     /// PPU-side bus write for pattern table addresses
     /// (`$0000-$1FFF`). Ignored for CHR ROM cartridges; writes CHR

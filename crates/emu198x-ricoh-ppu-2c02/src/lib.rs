@@ -41,7 +41,7 @@
 mod cartridge;
 pub mod palette;
 
-pub use cartridge::{Mirroring, PpuCartridge};
+pub use cartridge::{Mirroring, PatternFetch, PpuCartridge};
 use palette::PALETTE;
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
@@ -626,7 +626,7 @@ impl Ppu {
         if self.dot >= 337 {
             if self.dot == 337 || self.dot == 339 {
                 let nt_addr = 0x2000 | (self.v & 0x0FFF);
-                self.ppu_read(nt_addr, mapper);
+                self.ppu_read(nt_addr, mapper, None);
             }
             return;
         }
@@ -642,12 +642,12 @@ impl Ppu {
                     self.load_bg_shift_registers();
                 }
                 let nt_addr = 0x2000 | (self.v & 0x0FFF);
-                self.bg_next_tile_id = self.ppu_read(nt_addr, mapper);
+                self.bg_next_tile_id = self.ppu_read(nt_addr, mapper, None);
             }
             2 => {
                 let attr_addr =
                     0x23C0 | (self.v & 0x0C00) | ((self.v >> 4) & 0x38) | ((self.v >> 2) & 0x07);
-                let attr_byte = self.ppu_read(attr_addr, mapper);
+                let attr_byte = self.ppu_read(attr_addr, mapper, None);
                 let shift = ((self.v >> 4) & 0x04) | (self.v & 0x02);
                 self.bg_next_tile_attrib = (attr_byte >> shift) & 0x03;
             }
@@ -655,13 +655,13 @@ impl Ppu {
                 let bg_table = if self.ctrl & 0x10 != 0 { 0x1000u16 } else { 0 };
                 let fine_y = (self.v >> 12) & 0x07;
                 let addr = bg_table + u16::from(self.bg_next_tile_id) * 16 + fine_y;
-                self.bg_next_tile_lo = self.ppu_read(addr, mapper);
+                self.bg_next_tile_lo = self.ppu_read(addr, mapper, Some(PatternFetch::Background));
             }
             6 => {
                 let bg_table = if self.ctrl & 0x10 != 0 { 0x1000u16 } else { 0 };
                 let fine_y = (self.v >> 12) & 0x07;
                 let addr = bg_table + u16::from(self.bg_next_tile_id) * 16 + fine_y + 8;
-                self.bg_next_tile_hi = self.ppu_read(addr, mapper);
+                self.bg_next_tile_hi = self.ppu_read(addr, mapper, Some(PatternFetch::Background));
             }
             7 => {
                 self.increment_x();
@@ -993,8 +993,8 @@ impl Ppu {
         let addr = table
             .wrapping_add(u16::from(tile).wrapping_mul(16))
             .wrapping_add(sprite_row);
-        let mut lo = mapper.chr_read(addr);
-        let mut hi = mapper.chr_read(addr.wrapping_add(8));
+        let mut lo = mapper.chr_read_rendering(addr, PatternFetch::Sprite);
+        let mut hi = mapper.chr_read_rendering(addr.wrapping_add(8), PatternFetch::Sprite);
 
         if attribs & 0x40 != 0 {
             lo = flip_byte(lo);
@@ -1221,7 +1221,7 @@ impl Ppu {
                     // The buffer is filled with the nametable byte
                     // that would have been read at the mirrored
                     // address `addr & 0x2FFF`.
-                    self.read_buffer = self.ppu_read(addr & 0x2FFF, mapper);
+                    self.read_buffer = self.ppu_read(addr & 0x2FFF, mapper, None);
                     result
                 } else {
                     // A read on the CPU cycle immediately after another
@@ -1245,7 +1245,7 @@ impl Ppu {
                     } else {
                         self.read_buffer
                     };
-                    self.read_buffer = self.ppu_read(addr, mapper);
+                    self.read_buffer = self.ppu_read(addr, mapper, None);
                     self.refresh_open_bus(0xFF, result);
                     self.last_ppudata_read_clock = self.ppu_clock;
                     self.last_ppudata_result = result;
@@ -1266,6 +1266,7 @@ impl Ppu {
 
     /// CPU write to PPU register (`$2000-$2007` mirrored).
     pub fn cpu_write(&mut self, reg: u16, val: u8, mapper: &mut dyn PpuCartridge) {
+        mapper.notify_ppu_register_write(reg, val);
         // Writes to ANY PPU register refresh the full decay
         // register (per nesdev `ppu_open_bus` table — every cell
         // in the write row is `-`).
@@ -1338,12 +1339,20 @@ impl Ppu {
     //  PPU memory access
     // ════════════════════════════════════════════════════════════
 
-    fn ppu_read(&mut self, addr: u16, mapper: &mut dyn PpuCartridge) -> u8 {
+    fn ppu_read(
+        &mut self,
+        addr: u16,
+        mapper: &mut dyn PpuCartridge,
+        fetch: Option<PatternFetch>,
+    ) -> u8 {
         let addr = addr & 0x3FFF;
         self.bus_address = addr;
         mapper.notify_ppu_read(addr, self.rendering_active());
         match addr {
-            0x0000..=0x1FFF => mapper.chr_read(addr),
+            0x0000..=0x1FFF => match fetch {
+                Some(fetch) => mapper.chr_read_rendering(addr, fetch),
+                None => mapper.chr_read(addr),
+            },
             0x2000..=0x3EFF => {
                 if let Some(value) = mapper.nametable_read(addr) {
                     return value;
@@ -3204,12 +3213,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cartridge_distinguishes_rendering_fetches_from_ppudata() {
+        let mut ppu = Ppu::new();
+        let mut mapper = RecordingMapper::new();
+
+        ppu.dot = 5;
+        ppu.bg_fetch_cycle(&mut mapper);
+        ppu.dot = 7;
+        ppu.bg_fetch_cycle(&mut mapper);
+        ppu.load_sprite_pattern(0, &mut mapper);
+        ppu.cpu_read(0x2007, &mut mapper);
+
+        assert_eq!(
+            mapper.fetches,
+            [
+                PatternFetch::Background,
+                PatternFetch::Background,
+                PatternFetch::Sprite,
+                PatternFetch::Sprite,
+            ]
+        );
+        assert_eq!(mapper.reads.len(), 5);
+    }
+
+    #[test]
+    fn cartridge_sees_ppu_register_mirrors_and_writes_during_lockout() {
+        let mut ppu = Ppu::new();
+        ppu.allow_full_ppu_access = false;
+        let mut mapper = RecordingMapper::new();
+
+        ppu.cpu_write(0x2000, 0x20, &mut mapper);
+        ppu.cpu_write(0x2009, 0x18, &mut mapper);
+
+        assert_eq!(ppu.ctrl, 0);
+        assert_eq!(ppu.mask, 0);
+        assert_eq!(mapper.register_writes, [(0x2000, 0x20), (0x2009, 0x18)]);
+    }
+
     /// Wraps the dummy mapper and records the CHR addresses read, so a
     /// test can assert on the address a fetch *used* rather than on a
     /// recomputation of it.
     struct RecordingMapper {
         inner: Nrom,
         reads: Vec<u16>,
+        fetches: Vec<PatternFetch>,
+        register_writes: Vec<(u16, u8)>,
     }
 
     impl RecordingMapper {
@@ -3217,11 +3266,22 @@ mod tests {
             Self {
                 inner: dummy_mapper(),
                 reads: Vec::new(),
+                fetches: Vec::new(),
+                register_writes: Vec::new(),
             }
         }
     }
 
     impl PpuCartridge for RecordingMapper {
+        fn chr_read_rendering(&mut self, addr: u16, fetch: PatternFetch) -> u8 {
+            self.fetches.push(fetch);
+            self.chr_read(addr)
+        }
+
+        fn notify_ppu_register_write(&mut self, addr: u16, value: u8) {
+            self.register_writes.push((addr, value));
+        }
+
         fn chr_read(&mut self, addr: u16) -> u8 {
             self.reads.push(addr);
             self.inner.chr_read(addr)
