@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.3...emu198x-ricoh-ppu-2c02-v0.1.4) - 2026-12-28
+
+### Fixed
+
+- keep cartridge scanline counters running during sprite fetches
+
 ## [0.1.3](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.2...emu198x-ricoh-ppu-2c02-v0.1.3) - 2026-12-28
 
 ### Added
