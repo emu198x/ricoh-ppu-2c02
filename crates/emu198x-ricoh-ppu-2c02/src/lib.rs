@@ -567,8 +567,20 @@ impl Ppu {
     }
 
     fn tick_visible(&mut self, mapper: &mut dyn PpuCartridge) {
-        if self.rendering_enabled() {
-            if self.dot >= 1 && self.dot <= 256 {
+        if !self.rendering_enabled() {
+            // Output the background colour.
+            if (1..=256).contains(&self.dot) {
+                let bg_colour = self.palette_ram[0] & 0x3F;
+                let x = usize::from(self.dot - 1);
+                self.store_pixel(
+                    usize::from(self.scanline) * FB_WIDTH as usize + x,
+                    bg_colour,
+                );
+            }
+            return;
+        }
+        match self.dot {
+            1..=256 => {
                 self.render_pixel();
                 self.bg_fetch_cycle(mapper);
                 self.shift_registers();
@@ -576,8 +588,11 @@ impl Ppu {
                 // background pipeline so the overflow flag, secondary
                 // OAM contents and sprite-0 detection track HW timing.
                 self.sprite_eval_cycle();
+                if self.dot == 256 {
+                    self.increment_y();
+                }
             }
-            if self.dot >= 257 && self.dot <= 320 {
+            257..=320 => {
                 self.sprite_fetch_bus_cycle(mapper);
                 // Spread the pattern fetch across the window: load sprite
                 // `idx` at the 5th dot of its 8-dot slot (Mesen's case-4
@@ -590,27 +605,17 @@ impl Ppu {
                         self.load_sprite_pattern(idx, mapper);
                     }
                 }
+                if self.dot == 257 {
+                    self.copy_horizontal();
+                }
             }
-            if self.dot >= 321 && self.dot <= 340 {
+            321..=340 => {
                 self.bg_fetch_cycle(mapper);
                 if self.dot <= 336 {
                     self.shift_registers();
                 }
             }
-            if self.dot == 256 {
-                self.increment_y();
-            }
-            if self.dot == 257 {
-                self.copy_horizontal();
-            }
-        } else if self.dot >= 1 && self.dot <= 256 {
-            // Rendering disabled: output background colour.
-            let bg_colour = self.palette_ram[0] & 0x3F;
-            let x = (self.dot - 1) as usize;
-            let y = self.scanline as usize;
-            if y < FB_HEIGHT as usize && x < FB_WIDTH as usize {
-                self.store_pixel(y * FB_WIDTH as usize + x, bg_colour);
-            }
+            _ => {}
         }
     }
 
