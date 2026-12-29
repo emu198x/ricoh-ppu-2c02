@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.5...emu198x-ricoh-ppu-2c02-v0.1.6) - 2026-12-29
+
+### Performance
+
+- Draw a tile at a time when the CPU leaves the PPU alone
+
 ## [0.1.5](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.4...emu198x-ricoh-ppu-2c02-v0.1.5) - 2026-12-28
 
 ### Performance
