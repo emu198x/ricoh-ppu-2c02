@@ -17,6 +17,7 @@ repository = "https://github.com/emu198x/ricoh-ppu-2c02"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde-big-array = "0.5"
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -439,8 +439,235 @@ impl Ppu {
     /// realise the `_ppuOffset = 1` phase lag.
     pub fn run(&mut self, mapper: &mut dyn PpuCartridge, target_master_clock: u64) {
         while self.ppu_clock + self.master_divider <= target_master_clock {
-            self.tick(mapper);
+            if self.ppu_clock + 8 * self.master_divider > target_master_clock
+                || !self.run_stretch(mapper, target_master_clock)
+            {
+                self.tick(mapper);
+            }
         }
+    }
+
+    /// Advance several dots at once, as that many [`Self::tick`]s, where the
+    /// position allows it. At least eight dots must be left to run. Returns
+    /// whether it did.
+    fn run_stretch(&mut self, mapper: &mut dyn PpuCartridge, target: u64) -> bool {
+        let vblank = (240..self.pre_render_line).contains(&self.scanline);
+        if vblank || (self.scanline <= 239 && !self.rendering_enabled()) {
+            if self.scanline == 241 && self.dot <= 1 {
+                return false;
+            }
+            let left = (target - self.ppu_clock) / self.master_divider;
+            self.run_idle(mapper, left.min(u64::from(341 - self.dot)) as u16);
+            return true;
+        }
+        if self.scanline > 239 {
+            return false;
+        }
+        match self.dot {
+            1..=249 if self.dot % 8 == 1 => {
+                self.render_tile();
+                self.fetch_bg_tile(mapper, true);
+                if self.dot >= 65 || self.dot == 1 {
+                    let first = self.dot;
+                    for dot in first..first + 8 {
+                        self.dot = dot;
+                        self.sprite_eval_cycle();
+                    }
+                    self.dot = first;
+                }
+                if self.dot == 249 {
+                    self.increment_y();
+                }
+            }
+            257..=313 if self.dot % 8 == 1 => self.fetch_sprite_tile(mapper),
+            321 | 329 => self.fetch_bg_tile(mapper, self.dot == 329),
+            _ => return false,
+        }
+        self.prev_rendering_enabled = true;
+        self.dot += 8;
+        true
+    }
+
+    /// Pass `dots` dots of one line in which the PPU fetches nothing.
+    fn run_idle(&mut self, mapper: &mut dyn PpuCartridge, dots: u16) {
+        let end = self.dot + dots;
+        if self.scanline <= 239 {
+            let colour = self.palette_ram[0] & 0x3F;
+            let row = usize::from(self.scanline) * FB_WIDTH as usize;
+            for dot in self.dot.max(1)..end.min(257) {
+                self.store_pixel(row + usize::from(dot - 1), colour);
+            }
+        }
+        self.bus_address = self.v & 0x3FFF;
+        self.check_a12(mapper);
+        self.prev_rendering_enabled = self.rendering_enabled();
+        self.ppu_clock += u64::from(dots) * self.master_divider;
+        self.dot = end;
+        if self.dot > 340 {
+            self.start_next_line();
+        }
+    }
+
+    /// The four fetches of a background tile, two dots each, and the eight
+    /// shifts beside them. `load` first moves the last tile fetched into the
+    /// shift registers.
+    fn fetch_bg_tile(&mut self, mapper: &mut dyn PpuCartridge, load: bool) {
+        if load {
+            self.load_bg_shift_registers();
+        }
+        self.bg_shift_pattern_lo <<= 8;
+        self.bg_shift_pattern_hi <<= 8;
+        self.bg_shift_attrib_lo <<= 8;
+        self.bg_shift_attrib_hi <<= 8;
+
+        self.bg_next_tile_id = self.ppu_read(0x2000 | (self.v & 0x0FFF), mapper, None);
+        self.end_fetch(mapper);
+        let attr_addr =
+            0x23C0 | (self.v & 0x0C00) | ((self.v >> 4) & 0x38) | ((self.v >> 2) & 0x07);
+        let attr_byte = self.ppu_read(attr_addr, mapper, None);
+        let shift = ((self.v >> 4) & 0x04) | (self.v & 0x02);
+        self.bg_next_tile_attrib = (attr_byte >> shift) & 0x03;
+        self.end_fetch(mapper);
+        let table = if self.ctrl & 0x10 != 0 { 0x1000u16 } else { 0 };
+        let addr = table + u16::from(self.bg_next_tile_id) * 16 + ((self.v >> 12) & 0x07);
+        self.bg_next_tile_lo = self.ppu_read(addr, mapper, Some(PatternFetch::Background));
+        self.end_fetch(mapper);
+        self.bg_next_tile_hi = self.ppu_read(addr + 8, mapper, Some(PatternFetch::Background));
+        self.end_fetch(mapper);
+        self.increment_x();
+    }
+
+    /// The four fetches of one sprite, two dots each.
+    fn fetch_sprite_tile(&mut self, mapper: &mut dyn PpuCartridge) {
+        let index = usize::from((self.dot - 257) / 8);
+        self.oam_addr = 0;
+        self.bus_address = 0x2000 | (self.v & 0x0FFF);
+        mapper.notify_ppu_read(self.bus_address, true);
+        if self.dot == 257 {
+            self.copy_horizontal();
+        }
+        self.end_fetch(mapper);
+        self.bus_address =
+            0x23C0 | (self.v & 0x0C00) | ((self.v >> 4) & 0x38) | ((self.v >> 2) & 0x07);
+        mapper.notify_ppu_read(self.bus_address, true);
+        self.end_fetch(mapper);
+        self.bus_address = self.sprite_fetch_addr(index, false);
+        mapper.notify_ppu_read(self.bus_address & 0x3FFF, true);
+        if index < usize::from(self.sprite_count) {
+            self.load_sprite_pattern(index, mapper);
+        }
+        self.end_fetch(mapper);
+        self.bus_address = self.sprite_fetch_addr(index, true);
+        mapper.notify_ppu_read(self.bus_address & 0x3FFF, true);
+        self.end_fetch(mapper);
+    }
+
+    /// Finish a two-dot fetch: the board sees A12 on its first dot.
+    fn end_fetch(&mut self, mapper: &mut dyn PpuCartridge) {
+        self.check_a12(mapper);
+        self.ppu_clock += 2 * self.master_divider;
+    }
+
+    /// Draw the eight pixels from `dot`, as eight [`Self::render_pixel`]s with
+    /// the shifts and the load between them.
+    fn render_tile(&mut self) {
+        let x = usize::from(self.dot - 1);
+        // Two bits of colour and two of palette for each pixel; 0 is clear.
+        let mut colours = [0u8; 8];
+        if self.mask & 0x08 != 0 && (x != 0 || self.mask & 0x02 != 0) {
+            // The next tile's bits come in below the eight on show.
+            let row = |shifter: u16, next: u8| {
+                (((shifter & 0xFF00) | u16::from(next)) << self.fine_x >> 8) as u8
+            };
+            let attrib = |bit: u8| {
+                if self.bg_next_tile_attrib & bit != 0 {
+                    0xFF
+                } else {
+                    0
+                }
+            };
+            let lo = row(self.bg_shift_pattern_lo, self.bg_next_tile_lo);
+            let hi = row(self.bg_shift_pattern_hi, self.bg_next_tile_hi);
+            let palette_lo = row(self.bg_shift_attrib_lo, attrib(1));
+            let palette_hi = row(self.bg_shift_attrib_hi, attrib(2));
+            for (i, colour) in colours.iter_mut().enumerate() {
+                let bit = |row: u8| (row >> (7 - i)) & 1;
+                let pixel = bit(hi) << 1 | bit(lo);
+                if pixel != 0 {
+                    *colour = bit(palette_hi) << 3 | bit(palette_lo) << 2 | pixel;
+                }
+            }
+        }
+        if self.mask & 0x10 != 0 && (x != 0 || self.mask & 0x04 != 0) {
+            self.render_sprites(x, &mut colours);
+        }
+        let start = usize::from(self.scanline) * FB_WIDTH as usize + x;
+        for (i, colour) in colours.into_iter().enumerate() {
+            let colour = self.palette_ram[usize::from(colour)] & 0x3F;
+            self.store_pixel(start + i, colour);
+        }
+    }
+
+    /// Lay the sprites over eight background pixels from `x`.
+    fn render_sprites(&mut self, x: usize, colours: &mut [u8; 8]) {
+        // The first sprite with a solid pixel owns it, even one behind the
+        // background.
+        let mut owned = 0u8;
+        for i in 0..usize::from(self.sprite_count) {
+            let left = usize::from(self.sprite_x_counters[i]);
+            if left >= x + 8 || left + 8 <= x {
+                continue;
+            }
+            // Line the sprite's bits up with the tile's.
+            let place = |pattern: u8| {
+                if left >= x {
+                    pattern >> (left - x)
+                } else {
+                    pattern << (x - left)
+                }
+            };
+            let lo = place(self.sprite_patterns_lo[i]);
+            let hi = place(self.sprite_patterns_hi[i]);
+            let solid = (lo | hi) & !owned;
+            owned |= solid;
+            let attribs = self.sprite_attribs[i];
+            for (p, colour) in colours.iter_mut().enumerate() {
+                let bit = |row: u8| (row >> (7 - p)) & 1;
+                if bit(solid) == 0 {
+                    continue;
+                }
+                if *colour != 0 {
+                    if i == 0
+                        && self.sprite_zero_on_line
+                        && x + p != 255
+                        && self.bg_and_sprites_enabled()
+                    {
+                        self.status |= 0x40;
+                    }
+                    if attribs & 0x20 != 0 {
+                        continue;
+                    }
+                }
+                *colour = 0x10 | (attribs & 0x03) << 2 | bit(hi) << 1 | bit(lo);
+            }
+        }
+    }
+
+    /// How many dots are sure to pass before the PPU next sets or clears its
+    /// NMI output or starts a new picture, if the CPU leaves it alone. A
+    /// machine can let its CPU run that far ahead.
+    #[must_use]
+    pub fn quiet_dots(&self) -> u32 {
+        const VBLANK_LINE: u16 = 241;
+        let (line, dot): (u16, u16) = if (self.scanline, self.dot) <= (VBLANK_LINE, 1) {
+            (VBLANK_LINE, 1)
+        } else if self.scanline < self.pre_render_line || self.dot <= 1 {
+            (self.pre_render_line, 1)
+        } else {
+            // An odd frame drops the last dot.
+            (self.pre_render_line, 339)
+        };
+        (u32::from(line - self.scanline) * 341 + u32::from(dot)).saturating_sub(u32::from(self.dot))
     }
 
     /// Advance the PPU by one dot.
@@ -502,19 +729,23 @@ impl Ppu {
         self.ppu_clock = self.ppu_clock.saturating_add(self.master_divider);
         self.dot += 1;
         if self.dot > 340 {
-            self.dot = 0;
-            self.scanline += 1;
-            if self.scanline == self.pre_render_line {
-                // Entering the pre-render line ends the ~1-frame post-reset
-                // write-lockout (Mesen sets `_allowFullPpuAccess` here). The
-                // reset-initial pre-render pass is *placed* on this line
-                // rather than advanced into it, so it is correctly excluded.
-                self.allow_full_ppu_access = true;
-            }
-            if self.scanline > self.pre_render_line {
-                self.scanline = 0;
-                self.frame_odd = !self.frame_odd;
-            }
+            self.start_next_line();
+        }
+    }
+
+    fn start_next_line(&mut self) {
+        self.dot = 0;
+        self.scanline += 1;
+        if self.scanline == self.pre_render_line {
+            // Entering the pre-render line ends the ~1-frame post-reset
+            // write-lockout (Mesen sets `_allowFullPpuAccess` here). The
+            // reset-initial pre-render pass is *placed* on this line
+            // rather than advanced into it, so it is correctly excluded.
+            self.allow_full_ppu_access = true;
+        }
+        if self.scanline > self.pre_render_line {
+            self.scanline = 0;
+            self.frame_odd = !self.frame_odd;
         }
     }
 
@@ -3899,3 +4130,6 @@ mod tests {
         assert_eq!(ppu.nametable_ram[0x400], 0x77);
     }
 }
+
+#[cfg(test)]
+mod run_tests;
