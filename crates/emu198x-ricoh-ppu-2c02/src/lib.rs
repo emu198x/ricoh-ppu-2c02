@@ -217,6 +217,11 @@ pub struct Ppu {
     /// this or every odd frame comes out one dot early.
     #[serde(default = "default_odd_frame_dot_skip")]
     odd_frame_dot_skip: bool,
+    /// The scanline that starts vertical blank and asks for the NMI. Left out
+    /// of snapshots: it belongs to the chip, not to what it is doing, and the
+    /// machine sets it again.
+    #[serde(skip, default = "default_vblank_line")]
+    vblank_line: u16,
     /// Suppress VBL flag on the next tick. Set when $2002 is read
     /// on the exact PPU cycle that VBL would be set.
     suppress_vbl: bool,
@@ -295,6 +300,13 @@ fn default_odd_frame_dot_skip() -> bool {
 /// the 1-second probe in blargg ppu_open_bus test 3.
 pub const OPEN_BUS_DECAY_TICKS: u64 = 12_000_000;
 
+/// Where the 2C02 and 2C07 start vertical blank.
+const VBLANK_LINE: u16 = 241;
+
+fn default_vblank_line() -> u16 {
+    VBLANK_LINE
+}
+
 fn default_open_bus_decay() -> [u64; 8] {
     [0; 8]
 }
@@ -327,6 +339,33 @@ impl Ppu {
     /// Set `false` for PAL: the 2C07 has no short frame.
     pub fn set_odd_frame_dot_skip(&mut self, enabled: bool) {
         self.odd_frame_dot_skip = enabled;
+    }
+
+    /// The scanline that starts vertical blank and asks for the NMI.
+    #[must_use]
+    pub const fn vblank_line(&self) -> u16 {
+        self.vblank_line
+    }
+
+    /// Start vertical blank on scanline `line` instead of 241.
+    ///
+    /// The UA6538 in the Dendy and similar Famicom clones draws 312 lines like
+    /// a 2C07, but waits until line 291, so that a game has as long between
+    /// the NMI and the picture as on an NTSC console (NESdev wiki, "Cycle
+    /// reference chart"). It has no short frame either: see
+    /// [`Self::set_odd_frame_dot_skip`].
+    ///
+    /// Snapshots don't keep the line, so set it again after restoring one.
+    ///
+    /// # Panics
+    ///
+    /// If `line` is not between the picture and the pre-render line.
+    pub fn set_vblank_line(&mut self, line: u16) {
+        assert!(
+            (240..self.pre_render_line).contains(&line),
+            "vertical blank cannot start on line {line}"
+        );
+        self.vblank_line = line;
     }
 
     /// Create a PPU with the given pre-render scanline number.
@@ -402,6 +441,7 @@ impl Ppu {
             pre_render_line,
             master_divider: MASTER_CLOCK_DIVIDER,
             odd_frame_dot_skip: true,
+            vblank_line: VBLANK_LINE,
             suppress_vbl: false,
             bus_address: 0,
             prev_a12: false,
@@ -453,7 +493,7 @@ impl Ppu {
     fn run_stretch(&mut self, mapper: &mut dyn PpuCartridge, target: u64) -> bool {
         let vblank = (240..self.pre_render_line).contains(&self.scanline);
         if vblank || (self.scanline <= 239 && !self.rendering_enabled()) {
-            if self.scanline == 241 && self.dot <= 1 {
+            if self.scanline == self.vblank_line && self.dot <= 1 {
                 return false;
             }
             let left = (target - self.ppu_clock) / self.master_divider;
@@ -658,9 +698,8 @@ impl Ppu {
     /// machine can let its CPU run that far ahead.
     #[must_use]
     pub fn quiet_dots(&self) -> u32 {
-        const VBLANK_LINE: u16 = 241;
-        let (line, dot): (u16, u16) = if (self.scanline, self.dot) <= (VBLANK_LINE, 1) {
-            (VBLANK_LINE, 1)
+        let (line, dot): (u16, u16) = if (self.scanline, self.dot) <= (self.vblank_line, 1) {
+            (self.vblank_line, 1)
         } else if self.scanline < self.pre_render_line || self.dot <= 1 {
             (self.pre_render_line, 1)
         } else {
@@ -689,14 +728,14 @@ impl Ppu {
             self.bus_address = self.v & 0x3FFF;
         }
 
-        // VBlank start: VBL flag + NMI both at scanline 241 dot 1.
+        // VBlank start: VBL flag + NMI both at dot 1 of `vblank_line`.
         // Matches Mesen's `BeginVBlank` — under the multi-phase
         // CPU cycle + PPU lag introduced in Phase 4 of the
         // refactor, the suppression windows for blargg
         // 06-suppression / 07-nmi_on_timing / 08-nmi_off_timing
         // align around dot-1 assertion; the earlier dot-3 model
         // was a hack to compensate for the missing phase split.
-        if self.scanline == 241 && self.dot == 1 {
+        if self.scanline == self.vblank_line && self.dot == 1 {
             if self.suppress_vbl {
                 self.suppress_vbl = false;
             } else {
@@ -1434,7 +1473,7 @@ impl Ppu {
             // refresh those bits of the decay register; bits 4-0
             // are read from the decay register without refreshing.
             2 => {
-                if self.scanline == 241 && self.dot == 1 {
+                if self.scanline == self.vblank_line && self.dot == 1 {
                     self.suppress_vbl = true;
                 }
                 let status_bits = self.status & 0xE0;
