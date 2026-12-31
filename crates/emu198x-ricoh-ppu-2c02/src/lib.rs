@@ -300,6 +300,9 @@ fn default_odd_frame_dot_skip() -> bool {
 /// the 1-second probe in blargg ppu_open_bus test 3.
 pub const OPEN_BUS_DECAY_TICKS: u64 = 12_000_000;
 
+/// The pre-render line of a chip that draws 312 lines.
+const PAL_PRE_RENDER_LINE: u16 = 311;
+
 /// Where the 2C02 and 2C07 start vertical blank.
 const VBLANK_LINE: u16 = 241;
 
@@ -1714,7 +1717,7 @@ impl Ppu {
         } else {
             colour
         };
-        self.signal_codes[position] = u16::from(colour) | (u16::from(self.mask >> 5) << 6);
+        self.signal_codes[position] = u16::from(colour) | (u16::from(self.emphasis()) << 6);
         self.framebuffer[position] = self.apply_mask_effects(colour);
     }
 
@@ -1751,6 +1754,19 @@ impl Ppu {
         Ok(())
     }
 
+    /// The colours being emphasised: red in bit 0, green in bit 1 and blue in
+    /// bit 2. That is the order of the mask's top bits in a 2C02. The 2C07 and
+    /// the UA6538, the chips with 312 lines, have red and green the other way
+    /// round (NESdev wiki, "PPU registers").
+    fn emphasis(&self) -> u8 {
+        let bits = self.mask >> 5;
+        if self.pre_render_line == PAL_PRE_RENDER_LINE {
+            (bits & 4) | ((bits & 1) << 1) | ((bits >> 1) & 1)
+        } else {
+            bits
+        }
+    }
+
     fn apply_mask_effects(&self, palette_index: u8) -> u32 {
         let idx = if self.mask & 0x01 != 0 {
             (palette_index & 0x30) as usize
@@ -1759,7 +1775,7 @@ impl Ppu {
         };
 
         let argb = PALETTE[idx];
-        let emphasis = self.mask >> 5;
+        let emphasis = self.emphasis();
         if emphasis == 0 {
             return argb;
         }
@@ -2355,6 +2371,27 @@ mod tests {
         assert_eq!(out_r, base_r);
         assert_eq!(out_g, base_g * 13 / 16);
         assert_eq!(out_b, base_b * 13 / 16);
+    }
+
+    /// PAL chips swap red and green, in the picture and in the signal codes.
+    #[test]
+    fn pal_chips_swap_red_and_green_emphasis() {
+        for mask in 0..8u8 {
+            let mut ntsc = Ppu::new();
+            let mut pal = Ppu::new_with_timing(311, 5);
+            ntsc.mask = mask << 5;
+            pal.mask = [0, 2, 1, 3, 4, 6, 5, 7][usize::from(mask)] << 5;
+            ntsc.store_pixel(0, 0x20);
+            pal.store_pixel(0, 0x20);
+            assert_eq!(ntsc.framebuffer()[0], pal.framebuffer()[0], "{mask:03b}");
+            assert_eq!(ntsc.signal_codes()[0], pal.signal_codes()[0], "{mask:03b}");
+        }
+        // Bit 5 on its own: red in a 2C02, green in a 2C07.
+        let mut pal = Ppu::new_with_timing(311, 5);
+        pal.mask = 0x20;
+        let [_, r, g, b] = pal.apply_mask_effects(0x20).to_be_bytes();
+        let [_, base_r, base_g, base_b] = PALETTE[0x20].to_be_bytes();
+        assert!(r < base_r && g == base_g && b < base_b);
     }
 
     #[test]
