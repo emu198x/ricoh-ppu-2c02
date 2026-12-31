@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.6...emu198x-ricoh-ppu-2c02-v0.1.7) - 2026-12-31
+
+### Added
+
+- let a PPU start vertical blank on a later line
+
 ## [0.1.6](https://github.com/emu198x/ricoh-ppu-2c02/compare/emu198x-ricoh-ppu-2c02-v0.1.5...emu198x-ricoh-ppu-2c02-v0.1.6) - 2026-12-29
 
 ### Performance
