@@ -61,6 +61,9 @@ fn a_run_matches_single_dots() {
             Ppu::new_with_timing(261, 4)
         };
         ahead.set_odd_frame_dot_skip(!pal);
+        if seed % 8 == 0 {
+            ahead.set_vblank_line(291);
+        }
         let mut stepped = ahead.clone();
         let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
         let mut random = || {
@@ -149,6 +152,82 @@ fn a_run_matches_single_dots() {
     );
 }
 
+/// A Dendy's PPU asks for its NMI 20 lines before the pre-render line, as a
+/// 2C02 does, though its frame is as long as a 2C07's.
+#[test]
+fn vertical_blank_starts_on_the_chosen_line() {
+    for (pre_render, divider, line, before_picture) in [
+        (261, 4, None, 21),
+        (311, 5, None, 71),
+        (311, 5, Some(291), 21),
+    ] {
+        let mut ppu = Ppu::new_with_timing(pre_render, divider);
+        if let Some(line) = line {
+            ppu.set_vblank_line(line);
+        }
+        let mut board = Board {
+            chr: vec![0; 0x2000],
+            seen: Vec::new(),
+            mirroring: Mirroring::Vertical,
+        };
+        ppu.arm_nmi();
+        while !ppu.nmi {
+            ppu.tick(&mut board);
+        }
+        assert_eq!(ppu.scanline(), ppu.vblank_line());
+        assert_eq!(ppu.dot, 2, "the dot after the one that asks");
+        let mut dots = 0;
+        while ppu.scanline() != 0 {
+            ppu.tick(&mut board);
+            dots += 1;
+        }
+        assert_eq!(dots, before_picture * 341 - 2);
+        // From here to the next NMI, to the dot, in one go.
+        let start = ppu.ppu_clock;
+        let dots = u64::from(ppu.quiet_dots());
+        assert_eq!(dots, u64::from(ppu.vblank_line()) * 341 + 1);
+        ppu.run(&mut board, start + dots * divider);
+        assert!(!ppu.nmi);
+        ppu.run(&mut board, start + (dots + 1) * divider);
+        assert!(ppu.nmi);
+    }
+}
+
+/// Reading the status as the flag goes up hides it, wherever that is.
+#[test]
+fn a_late_vertical_blank_can_be_hidden_too() {
+    for (line, hidden) in [(291, true), (241, false)] {
+        let mut ppu = Ppu::new_with_timing(311, 5);
+        ppu.set_vblank_line(291);
+        let mut board = Board {
+            chr: vec![0; 0x2000],
+            seen: Vec::new(),
+            mirroring: Mirroring::Vertical,
+        };
+        while (ppu.scanline, ppu.dot) != (line, 1) {
+            ppu.tick(&mut board);
+        }
+        ppu.cpu_read(0x2002, &mut board);
+        while (ppu.scanline, ppu.dot) != (292, 0) {
+            ppu.tick(&mut board);
+        }
+        assert_eq!(ppu.status & 0x80 == 0, hidden, "read on line {line}");
+    }
+}
+
+/// A saved chip comes back with the usual line, as saves made before the line
+/// could be chosen do.
+#[test]
+fn a_snapshot_leaves_out_the_vertical_blank_line() {
+    let usual = Ppu::new_with_timing(311, 5);
+    let mut late = usual.clone();
+    late.set_vblank_line(291);
+    let saved = postcard::to_allocvec(&late).expect("encode");
+    assert!(saved == postcard::to_allocvec(&usual).expect("encode"));
+    let restored: Ppu = postcard::from_bytes(&saved).expect("decode");
+    assert_eq!(restored.vblank_line(), 241);
+}
+
 /// Sprite 0 can't hit on the last pixel of a line.
 #[test]
 fn a_tile_leaves_out_a_hit_on_the_last_pixel() {
@@ -168,6 +247,10 @@ fn a_tile_leaves_out_a_hit_on_the_last_pixel() {
 }
 
 impl Ppu {
+    fn arm_nmi(&mut self) {
+        self.nmi_output = true;
+    }
+
     /// A copy to compare often, without the slow part.
     fn without_picture(&mut self) -> Ppu {
         let picture = std::mem::take(&mut self.framebuffer);
